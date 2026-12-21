@@ -1,10 +1,12 @@
 import json
 import math
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from fastapi import FastAPI, HTTPException, Request as FastAPIRequest
+from fastapi.responses import FileResponse
 
 
 ROOT = Path(__file__).resolve().parent
@@ -25,8 +27,7 @@ def load_env_file():
         if "=" not in stripped:
             continue
         name, value = stripped.split("=", 1)
-        name = name.strip()
-        value = value.strip()
+        name, value = name.strip(), value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         else:
@@ -37,8 +38,10 @@ def load_env_file():
 load_env_file()
 REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL") or os.environ.get("REDIS_URL")
 REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN") or os.environ.get("REDIS_TOKEN")
-PORT = int(os.environ.get("PORT", "3000"))
 HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "3000"))
+
+app = FastAPI(title="Interview Prep Plan")
 
 
 class ApiError(Exception):
@@ -50,15 +53,15 @@ class ApiError(Exception):
 def redis_command(command):
     if not REDIS_URL or not REDIS_TOKEN:
         raise ApiError(
-            "Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to .env", 503
+            "Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to the server environment",
+            503,
         )
     if not REDIS_URL.lower().startswith("https://"):
         raise ApiError("Use the Upstash REST URL and REST token", 503)
 
-    body = json.dumps(command, separators=(",", ":")).encode("utf-8")
     request = Request(
         REDIS_URL,
-        data=body,
+        data=json.dumps(command, separators=(",", ":")).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {REDIS_TOKEN}",
             "Content-Type": "application/json",
@@ -75,100 +78,58 @@ def redis_command(command):
     return result.get("result")
 
 
-class RequestHandler(BaseHTTPRequestHandler):
-    server_version = "InterviewPrepPlan/1.0"
+@app.get("/")
+@app.get("/Interview_Prep_Plan.html")
+def get_plan():
+    if not HTML_FILE.is_file():
+        raise HTTPException(status_code=404, detail="Plan HTML was not found")
+    return FileResponse(HTML_FILE, media_type="text/html")
 
-    def log_message(self, fmt, *args):
-        # Keep request logs useful without ever printing credentials.
-        super().log_message(fmt, *args)
 
-    def send_json(self, status, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
+@app.get("/api/progress")
+def get_progress():
+    try:
+        saved = redis_command(["GET", REDIS_KEY])
+        progress = {}
+        if saved:
+            parsed = json.loads(saved)
+            if isinstance(parsed, dict):
+                progress = parsed
+        return {"progress": progress}
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=502, detail="Saved progress in Redis is invalid") from None
+    except ApiError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
 
-    def send_error_json(self, error):
-        self.send_json(getattr(error, "status", 500), {"error": str(error)})
 
-    def do_GET(self):
-        if self.path == "/api/progress":
-            try:
-                saved = redis_command(["GET", REDIS_KEY])
-                progress = {}
-                if saved:
-                    parsed = json.loads(saved)
-                    if isinstance(parsed, dict):
-                        progress = parsed
-                self.send_json(200, {"progress": progress})
-            except json.JSONDecodeError:
-                self.send_error_json(ApiError("Saved progress in Redis is invalid", 502))
-            except ApiError as error:
-                self.send_error_json(error)
-            return
+@app.put("/api/progress")
+async def put_progress(request: FastAPIRequest):
+    raw_body = await request.body()
+    if len(raw_body) > 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Request body is too large")
+    try:
+        submitted = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid JSON") from None
+    if not isinstance(submitted, dict):
+        raise HTTPException(status_code=400, detail="Progress must be a JSON object")
 
-        if self.path in ("/", "/Interview_Prep_Plan.html"):
-            try:
-                body = HTML_FILE.read_bytes()
-            except OSError:
-                self.send_error_json(ApiError("Could not read the plan HTML", 500))
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
-            return
-
-        self.send_json(404, {"error": "Not found"})
-
-    def do_PUT(self):
-        if self.path != "/api/progress":
-            self.send_json(404, {"error": "Not found"})
-            return
+    progress = {}
+    for key, value in submitted.items():
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length > 1024 * 1024:
-                raise ApiError("Request body is too large", 413)
-            submitted = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(submitted, dict):
-                raise ApiError("Progress must be a JSON object", 400)
-            progress = {}
-            for key, value in submitted.items():
-                try:
-                    state = float(value)
-                except (TypeError, ValueError):
-                    continue
-                if len(key) <= 200 and math.isfinite(state) and state:
-                    progress[key] = int(state) if state.is_integer() else state
-            redis_command(["SET", REDIS_KEY, json.dumps(progress, separators=(",", ":"))])
-            self.send_json(200, {"ok": True})
-        except json.JSONDecodeError:
-            self.send_error_json(ApiError("Invalid JSON", 400))
-        except (UnicodeDecodeError, ValueError):
-            self.send_error_json(ApiError("Invalid request", 400))
-        except ApiError as error:
-            self.send_error_json(error)
+            state = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if len(key) <= 200 and math.isfinite(state) and state:
+            progress[key] = int(state) if state.is_integer() else state
+    try:
+        redis_command(["SET", REDIS_KEY, json.dumps(progress, separators=(",", ":"))])
+    except ApiError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+    return {"ok": True}
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer((HOST, PORT), RequestHandler)
-    print(f"Interview prep plan: http://localhost:{PORT}", flush=True)
-    if not REDIS_URL or not REDIS_TOKEN:
-        print(
-            "Upstash sync is not configured. Add UPSTASH_REDIS_REST_URL and "
-            "UPSTASH_REDIS_REST_TOKEN to .env.",
-            flush=True,
-        )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nServer stopped.", flush=True)
-    finally:
-        server.server_close()
+    import uvicorn
+
+    uvicorn.run(app, host=HOST, port=PORT)
